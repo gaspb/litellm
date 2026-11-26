@@ -99,6 +99,7 @@ audit_log_callbacks: list[object] = []
 batch_line_item_callbacks: Sequence[CALLBACK_TYPES] = ()
 _custom_logger_compatible_callbacks_literal = Literal[
     "lago",
+    "meteroid",
     "openmeter",
     "logfire",
     "literalai",
