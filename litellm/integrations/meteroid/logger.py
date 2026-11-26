@@ -2,13 +2,13 @@
 
 import asyncio
 import atexit
-import os
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, get_args
+from typing import TYPE_CHECKING, Final
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
@@ -20,22 +20,19 @@ from litellm.integrations.meteroid.events import (
     events_for,
     identities_before_call,
 )
+from litellm.integrations.meteroid.settings import configured_params, resolve_settings
+from litellm.integrations.meteroid.sync_flusher import SyncFlusher
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.env_utils import get_env_float_in_range, get_env_int_in_range
 from litellm.litellm_core_utils.internal_call_metadata import logged_event_key
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # factory stub leaves params untyped
     get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # factory stub leaves params untyped
     httpxSpecialProvider,
 )
-from litellm.secret_managers.main import get_secret_str, str_to_bool
 from litellm.types.integrations.meteroid import (
-    DEFAULT_API_BASE,
-    DEFAULT_CUSTOMER_SOURCES,
-    DEFAULT_EVENT_CODE,
-    MAX_EVENTS_PER_REQUEST,
-    CustomerSource,
+    SETTINGS_REFRESH_SECONDS,
     MeteroidEvent,
+    MeteroidInitParams,
     MeteroidSettings,
     WalletVerdict,
 )
@@ -44,37 +41,6 @@ if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.types.utils import CallTypesLiteral
-
-_CUSTOMER_SOURCES: Final = TypeAdapter(tuple[CustomerSource, ...])
-
-
-def _customer_sources(configured: str | None) -> tuple[CustomerSource, ...]:
-    if not configured:
-        return DEFAULT_CUSTOMER_SOURCES
-    names: Final = tuple(name.strip() for name in configured.split(",") if name.strip())
-    known: Final = tuple(name for name in names if name in get_args(CustomerSource))
-    if len(known) < len(names):
-        verbose_logger.warning("Meteroid: METEROID_CUSTOMER_ID_FROM=%s names unknown sources, ignored", configured)
-    return _CUSTOMER_SOURCES.validate_python(known) or DEFAULT_CUSTOMER_SOURCES
-
-
-def settings_from_env() -> MeteroidSettings:
-    api_key: Final = get_secret_str("METEROID_API_KEY")
-    if not api_key:
-        raise ValueError("Meteroid logging requires METEROID_API_KEY")
-    return MeteroidSettings(
-        api_key=api_key,
-        api_base=get_secret_str("METEROID_API_BASE") or DEFAULT_API_BASE,
-        event_code=os.getenv("METEROID_EVENT_CODE") or DEFAULT_EVENT_CODE,
-        customer_sources=_customer_sources(os.getenv("METEROID_CUSTOMER_ID_FROM")),
-        batch_size=get_env_int_in_range("METEROID_BATCH_SIZE", 100, 1, MAX_EVENTS_PER_REQUEST),
-        flush_interval=get_env_float_in_range("METEROID_FLUSH_INTERVAL", 5.0, 0.1, 3600.0),
-        credit_gate=str_to_bool(os.getenv("METEROID_CREDIT_GATE")) is True,
-        gate_currency=os.getenv("METEROID_CREDIT_GATE_CURRENCY") or None,
-        gate_credit_unit=os.getenv("METEROID_CREDIT_GATE_CREDIT_UNIT") or None,
-        gate_timeout=get_env_float_in_range("METEROID_CREDIT_GATE_TIMEOUT", 1.0, 0.01, 30.0),
-        gate_fail_open=str_to_bool(os.getenv("METEROID_CREDIT_GATE_FAIL_OPEN")) is not False,
-    )
 
 
 def _is_sync_call(kwargs: Mapping[str, object]) -> bool:
@@ -131,14 +97,16 @@ class MeteroidLogger(CustomBatchLogger):
 
     def __init__(
         self,
-        settings: MeteroidSettings | None = None,
+        params: MeteroidInitParams | None = None,
         client: MeteroidClient | None = None,
         start_periodic_flush: bool = True,
     ) -> None:
-        resolved: Final = settings if settings is not None else settings_from_env()
-        self.settings: Final = resolved
+        self.params: Final = params if params is not None else configured_params()
+        resolved: Final = resolve_settings(self.params)  # refuse to start without a key, not at the first flush
+        self._settings: MeteroidSettings = resolved
+        self._settings_read_at: float = time.monotonic()
         self.client: Final = client or MeteroidClient(
-            resolved,
+            lambda: self.settings,
             http_client=get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback),
             sync_http_client=get_httpx_client(),
         )
@@ -148,6 +116,9 @@ class MeteroidLogger(CustomBatchLogger):
             flush_interval=resolved.flush_interval,
         )
         self.log_queue: list[MeteroidEvent] = []  # mutable-ok: CustomBatchLogger drains it in place
+        self.sync_flusher: Final = SyncFlusher(
+            self.client.ingest_sync, resolved.batch_size, resolved.flush_interval, self.max_queue_size
+        )
         self._in_flight: int = 0
         self._flushing: bool = False
         self._batch_flush_task: asyncio.Task[None] | None = None
@@ -155,6 +126,19 @@ class MeteroidLogger(CustomBatchLogger):
             self._start_periodic_flush_task() if start_periodic_flush else None
         )
         atexit.register(self.flush_at_exit)
+
+    @property
+    def settings(self) -> MeteroidSettings:
+        """Re-read at most every ``SETTINGS_REFRESH_SECONDS``, so Admin UI edits apply without a restart."""
+        now: Final = time.monotonic()
+        if now - self._settings_read_at < SETTINGS_REFRESH_SECONDS:
+            return self._settings
+        try:
+            self._settings = resolve_settings(self.params)
+        except ValueError:
+            verbose_logger.warning("Meteroid: the API key is no longer set, the last settings are kept")
+        self._settings_read_at = now
+        return self._settings
 
     def _start_periodic_flush_task(self) -> asyncio.Task[None] | None:
         try:
@@ -225,17 +209,10 @@ class MeteroidLogger(CustomBatchLogger):
     ) -> None:
         if not _is_sync_call(kwargs):
             return
-        events: Final = self._events_of(kwargs)
-        if not events:
-            return
-        failure: Final = self.client.ingest_sync(events)
-        if failure is None:
-            return
-        if failure.retryable:
-            verbose_logger.warning("Meteroid: %s, queued for the next flush", failure.detail)
-            self._enqueue(events)
-            return
-        verbose_logger.error("Meteroid: dropping %s events, %s", len(events), failure.detail)
+        try:
+            self.sync_flusher.put(self._events_of(kwargs))
+        except Exception:  # noqa: BLE001  # logging must never break the request path
+            verbose_logger.exception("Meteroid: failed to queue a call's events")
 
     async def flush_queue(self, skip_if_flushing: bool = False) -> None:
         if skip_if_flushing and self._flushing:
@@ -263,6 +240,7 @@ class MeteroidLogger(CustomBatchLogger):
             verbose_logger.error("Meteroid: dropping %s events, %s", len(chunk), failure.detail)
 
     def flush_at_exit(self) -> None:
+        self.sync_flusher.drain()
         pending: Final = tuple(self.log_queue)
         for start in range(0, len(pending), self.batch_size):
             failure = self.client.ingest_sync(pending[start : start + self.batch_size])

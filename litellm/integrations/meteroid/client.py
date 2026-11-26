@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final
@@ -89,17 +89,26 @@ def _ingest_outcome(response: httpx.Response) -> MeteroidIngestFailure | None:
 
 
 class MeteroidClient:
+    """``settings`` is read on every request, so a key or base url edited in the Admin UI applies without a restart."""
+
     def __init__(
         self,
-        settings: MeteroidSettings,
+        settings: Callable[[], MeteroidSettings],
         http_client: AsyncHTTPHandler,
         sync_http_client: HTTPHandler,
     ) -> None:
-        self.settings: Final = settings
+        self.settings_source: Final = settings
         self.http_client: Final = http_client
         self.sync_http_client: Final = sync_http_client
-        self.headers: Final = MappingProxyType(
-            {"Authorization": f"Bearer {settings.api_key}", "Content-Type": "application/json"}
+
+    @property
+    def settings(self) -> MeteroidSettings:
+        return self.settings_source()
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        return MappingProxyType(
+            {"Authorization": f"Bearer {self.settings.api_key}", "Content-Type": "application/json"}
         )
 
     @property
@@ -132,15 +141,13 @@ class MeteroidClient:
 
     async def wallet_check(self, customer: str) -> WalletVerdict:
         """Whether the customer may spend now. Anything but a clear answer is ``unavailable``."""
+        timeout: Final = self.settings.gate_timeout
         try:
             response: Final = await asyncio.wait_for(
                 self.http_client.client.get(
-                    self._wallet_url(customer),
-                    params=self._wallet_params(),
-                    headers=self.headers,
-                    timeout=self.settings.gate_timeout,
+                    self._wallet_url(customer), params=self._wallet_params(), headers=self.headers, timeout=timeout
                 ),
-                timeout=self.settings.gate_timeout,
+                timeout=timeout,
             )
         except (asyncio.TimeoutError, httpx.HTTPError) as error:
             verbose_logger.warning("Meteroid: credit check failed, %s", error)

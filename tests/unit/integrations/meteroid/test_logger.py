@@ -1,5 +1,7 @@
 import asyncio
 import json
+import threading
+from collections import deque
 from collections.abc import Callable
 
 import httpx
@@ -13,7 +15,8 @@ from litellm.integrations.meteroid import MeteroidLogger
 from litellm.integrations.meteroid.client import MeteroidClient
 from litellm.litellm_core_utils.litellm_logging import build_custom_logger_compatible_class
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.types.integrations.meteroid import MeteroidSettings
+from litellm.integrations.meteroid.settings import resolve_settings
+from litellm.types.integrations.meteroid import MeteroidInitParams
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import ModelResponse, Usage
 
@@ -49,15 +52,15 @@ class Meteroid:
         return [event["event_id"] for batch in self.batches for event in batch["events"]]
 
 
-def _logger(handler: Callable[[httpx.Request], object], **settings: object) -> MeteroidLogger:
-    resolved = MeteroidSettings(api_key="mtr_test", api_base="https://meteroid.test", **settings)
+def _logger(handler: Callable[[httpx.Request], object], **params: object) -> MeteroidLogger:
+    configured = MeteroidInitParams(api_key="mtr_test", api_base="https://meteroid.test", **params)
     transport = httpx.MockTransport(handler)
     client = MeteroidClient(
-        resolved,
+        lambda: resolve_settings(configured),
         http_client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=transport)),
         sync_http_client=HTTPHandler(client=httpx.Client(transport=transport)),
     )
-    return MeteroidLogger(settings=resolved, client=client, start_periodic_flush=False)
+    return MeteroidLogger(params=configured, client=client, start_periodic_flush=False)
 
 
 def _logged(call_id: str, customer: str = "acme") -> dict:
@@ -282,14 +285,54 @@ async def test_an_event_arriving_during_a_successful_flush_is_kept_for_the_next(
     assert [event["event_id"] for event in logger.log_queue] == [f"call-2:{c}" for c in ACME_CALL_CLASSES]
 
 
-def test_a_synchronous_sdk_call_is_sent_at_once():
+def _sync_logged(call_id: str) -> dict:
+    return {**_logged(call_id), "litellm_params": {}}
+
+
+def test_a_synchronous_sdk_call_returns_without_waiting_on_meteroid():
+    returned = threading.Event()
+    release = threading.Event()
+    seen_after_return: list[bool] = []
+
+    def slow_meteroid(request: httpx.Request) -> httpx.Response:
+        release.wait(timeout=10)
+        seen_after_return.append(returned.is_set())
+        return Meteroid()(request)
+
+    logger = _logger(slow_meteroid, batch_size=4)
+
+    logger.log_success_event(_sync_logged("call-1"), None, None, None)
+    returned.set()
+    release.set()
+    logger.sync_flusher.drain()
+
+    assert seen_after_return == [True]
+
+
+def test_synchronous_calls_are_sent_in_batches_from_the_background():
     meteroid = Meteroid()
-    logger = _logger(meteroid)
-    kwargs = {**_logged("call-1"), "litellm_params": {}}
+    logger = _logger(meteroid, batch_size=8, flush_interval=3600)
 
-    logger.log_success_event(kwargs, None, None, None)
+    logger.log_success_event(_sync_logged("call-1"), None, None, None)
+    logger.log_success_event(_sync_logged("call-2"), None, None, None)
+    logger.log_success_event(_sync_logged("call-3"), None, None, None)
+    logger.sync_flusher.drain()
 
-    assert meteroid.event_ids() == [f"call-1:{c}" for c in ACME_CALL_CLASSES]
+    assert [len(batch["events"]) for batch in meteroid.batches] == [8, 4]
+    assert meteroid.event_ids() == [f"{call}:{c}" for call in ("call-1", "call-2", "call-3") for c in ACME_CALL_CLASSES]
+
+
+def test_a_full_synchronous_batch_goes_out_without_waiting_for_the_flush_interval():
+    meteroid = Meteroid()
+    sent = threading.Event()
+    meteroid.on_batch = sent.set
+    logger = _logger(meteroid, batch_size=8, flush_interval=3600)
+
+    logger.log_success_event(_sync_logged("call-1"), None, None, None)
+    logger.log_success_event(_sync_logged("call-2"), None, None, None)
+
+    assert sent.wait(timeout=10), "a full batch waited for the hour-long interval"
+    logger.sync_flusher.drain()
 
 
 def test_an_async_call_seen_by_the_synchronous_hook_is_not_sent_twice():
@@ -297,26 +340,28 @@ def test_an_async_call_seen_by_the_synchronous_hook_is_not_sent_twice():
     logger = _logger(meteroid)
 
     logger.log_success_event(_logged("call-1"), None, None, None)
+    logger.flush_at_exit()
 
     assert meteroid.batches == []
 
 
-def test_a_synchronous_call_meteroid_cannot_take_is_sent_at_exit():
+def test_a_synchronous_batch_meteroid_cannot_take_is_kept_and_sent_at_exit():
     meteroid = Meteroid(statuses=(503,))
-    logger = _logger(meteroid)
+    logger = _logger(meteroid, batch_size=4, flush_interval=3600)
+    first_attempt = threading.Event()
+    meteroid.on_batch = first_attempt.set
 
-    logger.log_success_event({**_logged("call-1"), "litellm_params": {}}, None, None, None)
+    logger.log_success_event(_sync_logged("call-1"), None, None, None)
+    first_attempt.wait(timeout=10)
     logger.flush_at_exit()
 
     first, second = (tuple(event["event_id"] for event in batch["events"]) for batch in meteroid.batches)
     assert first == second
-    assert logger.log_queue == []
+    assert logger.sync_flusher.pending == deque()
 
 
 def test_the_meteroid_callback_string_builds_one_meteroid_logger(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("METEROID_API_KEY", "mtr_from_env")
-    monkeypatch.setenv("METEROID_CUSTOMER_ID_FROM", "team_alias, nonsense ,user_id")
-    monkeypatch.setenv("METEROID_CREDIT_GATE", "true")
 
     first = build_custom_logger_compatible_class("meteroid", internal_usage_cache=None, llm_router=None)
     second = build_custom_logger_compatible_class("meteroid", internal_usage_cache=None, llm_router=None)
@@ -324,9 +369,6 @@ def test_the_meteroid_callback_string_builds_one_meteroid_logger(monkeypatch: py
     assert isinstance(first, MeteroidLogger)
     assert second is first
     assert first.settings.api_key == "mtr_from_env"
-    assert first.settings.customer_sources == ("team_alias", "user_id")
-    assert first.settings.credit_gate is True
-    assert first.settings.gate_fail_open is True
 
 
 def test_the_meteroid_callback_refuses_to_start_without_an_api_key(monkeypatch: pytest.MonkeyPatch):
@@ -356,8 +398,8 @@ class Wallet:
         return httpx.Response(200, json={"has_access": not self.exhausted})
 
 
-def _gated(wallet: Wallet, **settings: object) -> MeteroidLogger:
-    return _logger(wallet, credit_gate=True, gate_currency="EUR", **settings)
+def _gated(wallet: Wallet, **params: object) -> MeteroidLogger:
+    return _logger(wallet, credit_gate=True, credit_gate_currency="EUR", **params)
 
 
 async def _call_for(logger: MeteroidLogger, customer: str = "acme", cache: DualCache | None = None) -> dict | None:
@@ -378,7 +420,7 @@ async def test_a_customer_with_credit_goes_through_after_one_wallet_check():
 
 async def test_an_exhausted_wallet_is_refused_once_the_cached_answer_expires():
     wallet = Wallet()
-    logger = _gated(wallet, gate_cache_seconds=1.0)
+    logger = _gated(wallet)
     cache = DualCache()
 
     with time_machine.travel(1795000000, tick=False) as clock:
@@ -410,7 +452,7 @@ async def test_an_unknown_customer_is_refused_even_when_failing_open():
     ids=["no wallet check on this instance", "server error", "timeout"],
 )
 async def test_meteroid_unable_to_answer_lets_the_call_through_when_failing_open(wallet: Wallet):
-    logger = _gated(wallet, gate_timeout=0.05)
+    logger = _gated(wallet, credit_gate_timeout=0.05)
 
     assert await _call_for(logger) is not None
 
@@ -421,7 +463,7 @@ async def test_meteroid_unable_to_answer_lets_the_call_through_when_failing_open
     ids=["no wallet check on this instance", "server error", "timeout"],
 )
 async def test_meteroid_unable_to_answer_refuses_the_call_when_failing_closed(wallet: Wallet):
-    logger = _gated(wallet, gate_timeout=0.05, gate_fail_open=False)
+    logger = _gated(wallet, credit_gate_timeout=0.05, credit_gate_fail_open=False)
 
     with pytest.raises(HTTPException) as refused:
         await _call_for(logger)
