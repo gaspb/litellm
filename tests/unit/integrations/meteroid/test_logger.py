@@ -69,7 +69,7 @@ def _logged(call_id: str, customer: str = "acme") -> dict:
         "standard_logging_object": {
             "litellm_call_id": call_id,
             "id": "chatcmpl-shared-by-the-provider",
-            "model": "gpt-4.1",
+            "model": "test-model",
             "custom_llm_provider": "openai",
             "prompt_tokens": 1200,
             "completion_tokens": 350,
@@ -111,13 +111,13 @@ async def test_a_proxied_call_is_billed_with_its_token_classes_and_no_content():
         cache_read_input_tokens=300,
     )
     response = ModelResponse(
-        model="claude-sonnet-4-5",
+        model="test-model",
         choices=[{"message": {"role": "assistant", "content": "SECRET ANSWER"}}],
         usage=usage,
     )
 
     await litellm.acompletion(
-        model="anthropic/claude-sonnet-4-5",
+        model="anthropic/test-model",
         messages=[{"role": "user", "content": "SECRET PROMPT"}],
         mock_response=response,
         callbacks=[logger],
@@ -403,7 +403,7 @@ def _gated(wallet: Wallet, **params: object) -> MeteroidLogger:
 
 
 async def _call_for(logger: MeteroidLogger, customer: str = "acme", cache: DualCache | None = None) -> dict | None:
-    data = {"model": "gpt-4.1", "user": customer, "messages": []}
+    data = {"model": "test-model", "user": customer, "messages": []}
     return await logger.async_pre_call_hook(UserAPIKeyAuth(), cache or DualCache(), data, "acompletion")
 
 

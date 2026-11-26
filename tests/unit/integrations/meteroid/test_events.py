@@ -24,8 +24,8 @@ def _call(**metadata: object) -> LoggedCall:
     return LoggedCall.model_validate(
         {
             "litellm_call_id": "call-1",
-            "model": "gpt-4.1-2025-04-14",
-            "model_group": "gpt-4.1",
+            "model": "test-model-2026-01-01",
+            "model_group": "test-model",
             "custom_llm_provider": "openai",
             "prompt_tokens": 1200,
             "completion_tokens": 350,
@@ -53,7 +53,7 @@ def test_a_call_becomes_one_event_per_token_class_with_tokens():
             "customer": "ext:acme",
             "timestamp": "2026-11-18T11:06:40.250000Z",
             "properties": {
-                "model": "gpt-4.1",
+                "model": "test-model",
                 "provider": "openai",
                 "token_class": "input",
                 "request_id": "call-1",
@@ -68,7 +68,7 @@ def test_a_call_becomes_one_event_per_token_class_with_tokens():
             "customer": "ext:acme",
             "timestamp": "2026-11-18T11:06:40.250000Z",
             "properties": {
-                "model": "gpt-4.1",
+                "model": "test-model",
                 "provider": "openai",
                 "token_class": "output",
                 "request_id": "call-1",
@@ -81,7 +81,7 @@ def test_a_call_becomes_one_event_per_token_class_with_tokens():
             "customer": "ext:acme",
             "timestamp": "2026-11-18T11:06:40.250000Z",
             "properties": {
-                "model": "gpt-4.1",
+                "model": "test-model",
                 "provider": "openai",
                 "token_class": "cache_read",
                 "request_id": "call-1",
@@ -94,7 +94,7 @@ def test_a_call_becomes_one_event_per_token_class_with_tokens():
             "customer": "ext:acme",
             "timestamp": "2026-11-18T11:06:40.250000Z",
             "properties": {
-                "model": "gpt-4.1",
+                "model": "test-model",
                 "provider": "openai",
                 "token_class": "reasoning",
                 "request_id": "call-1",
