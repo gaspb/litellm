@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 
@@ -320,6 +321,26 @@ def test_synchronous_calls_are_sent_in_batches_from_the_background():
 
     assert [len(batch["events"]) for batch in meteroid.batches] == [8, 4]
     assert meteroid.event_ids() == [f"{call}:{c}" for call in ("call-1", "call-2", "call-3") for c in ACME_CALL_CLASSES]
+
+
+def test_a_synchronous_sdk_call_is_billed_to_the_user_it_names():
+    meteroid = Meteroid()
+    logger = _logger(meteroid, batch_size=2, flush_interval=3600)
+
+    litellm.completion(
+        model="openai/test-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        mock_response="Hi",
+        user="acme",
+        callbacks=[logger],
+    )
+    for _ in range(100):
+        if meteroid.batches:
+            break
+        time.sleep(0.05)
+    logger.sync_flusher.drain()
+
+    assert {event["customer"] for batch in meteroid.batches for event in batch["events"]} == {"ext:acme"}
 
 
 def test_a_full_synchronous_batch_goes_out_without_waiting_for_the_flush_interval():

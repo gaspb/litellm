@@ -185,6 +185,13 @@ def test_the_customer_is_the_first_configured_identity_the_call_carries(
     assert customer_of(identities, ("customer_org_alias", "end_user", "team_alias")) == expected
 
 
+def test_an_sdk_call_names_its_customer_by_the_request_s_user():
+    sdk_call = LoggedCall.model_validate({"end_user": None, "model_parameters": {"user": "acme", "max_tokens": 5}})
+    proxied_call = LoggedCall.model_validate({"end_user": "acme", "model_parameters": {"user": "upstream-id"}})
+
+    assert identities_of_call(sdk_call).end_user == identities_of_call(proxied_call).end_user == "acme"
+
+
 @pytest.mark.parametrize(
     ("logged", "auth", "body_user", "expected"),
     [

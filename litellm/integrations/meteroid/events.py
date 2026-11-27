@@ -44,6 +44,10 @@ class _RequesterMetadata(_Logged):
     payer: object = None
 
 
+class _ModelParameters(_Logged):
+    user: object = None
+
+
 class LoggedMetadata(_Logged):
     usage_object: _Usage | None = None
     requester_metadata: _RequesterMetadata | None = None
@@ -69,6 +73,7 @@ class LoggedCall(_Logged):
     response_cost: float | None = None
     endTime: float | None = None
     end_user: str | None = None
+    model_parameters: _ModelParameters | None = None
     metadata: LoggedMetadata = LoggedMetadata()
 
 
@@ -83,12 +88,18 @@ class CustomerIdentities:
     key_alias: str | None
 
 
+def _request_user(call: LoggedCall) -> str | None:
+    """The request's ``user`` field: LiteLLM logs it as ``end_user`` for proxied calls only, not SDK ones."""
+    user: Final = call.model_parameters.user if call.model_parameters else None
+    return user if isinstance(user, str) else None
+
+
 def identities_of_call(call: LoggedCall) -> CustomerIdentities:
     metadata: Final = call.metadata
     return CustomerIdentities(
         customer_org_alias=metadata.user_api_key_customer_org_alias,
         customer_member_id=metadata.user_api_key_customer_member_id,
-        end_user=call.end_user or metadata.user_api_key_end_user_id,
+        end_user=call.end_user or metadata.user_api_key_end_user_id or _request_user(call),
         team_id=metadata.user_api_key_team_id,
         team_alias=metadata.user_api_key_team_alias,
         user_id=metadata.user_api_key_user_id,
